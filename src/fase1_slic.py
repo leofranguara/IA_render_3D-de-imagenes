@@ -140,14 +140,15 @@ def segmentar_objeto_sin_fondo(img_bgr: np.ndarray, mascara_alfa: np.ndarray | N
     # (como cielo, paredes lisas o humo/neblina en las esquinas) para garantizar que nunca se tomen como objeto.
     es_fondo_esquina = np.zeros((h, w), dtype=bool)
     semillas = [(2, 2), (2, w - 3), (h - 3, 2), (h - 3, w - 3), (2, mw), (h - 3, mw)]
-    img_flood = cv2.GaussianBlur(img_bgr, (7, 7), 0)
+    img_flood = cv2.GaussianBlur(img_bgr, (3, 3), 0)
     tol = (18, 18, 18)
     for sy, sx in semillas:
         if float(hsv[sy, sx, 1]) < 55.0:  # esquina poco saturada (gris, blanco, negro, asfalto, humo, cielo suave)
             mask_ff = np.zeros((h + 2, w + 2), dtype=np.uint8)
             cv2.floodFill(
                 img_flood.copy(), mask_ff, (sx, sy), (0, 0, 0),
-                loDiff=tol, upDiff=tol, flags=4 | (1 << 8) | cv2.FLOODFILL_MASK_ONLY
+                loDiff=tol, upDiff=tol,
+                flags=4 | (1 << 8) | cv2.FLOODFILL_MASK_ONLY | cv2.FLOODFILL_FIXED_RANGE,
             )
             region_ff = mask_ff[1:-1, 1:-1] > 0
             # Si la región inundada no cubre más del 75% de la imagen, es fondo conectado al borde
@@ -169,6 +170,41 @@ def segmentar_objeto_sin_fondo(img_bgr: np.ndarray, mascara_alfa: np.ndarray | N
 
     sat = hsv[:, :, 1]
     sat_borde_p85 = float(np.percentile(sat[borde_mask], 85))
+
+    # Vía rápida exacta para fondos sólidos/uniformes (ej. recortes de estudio en blanco puro sin canal alfa):
+    # evita que el filtro de sombras o GrabCut borren caras oscuras o líneas grises del objeto (ej. cubo Rubik).
+    rim_mask = np.zeros((h, w), dtype=bool)
+    rim_mask[:2, :] = True
+    rim_mask[-2:, :] = True
+    rim_mask[:, :2] = True
+    rim_mask[:, -2:] = True
+    std_rim = np.std(lab[rim_mask], axis=0)
+    fondo_uniforme = (
+        float(es_fondo_esquina[rim_mask].mean()) > 0.88 and
+        float(std_rim[0]) < 8.0 and float(std_rim[1]) < 4.5 and float(std_rim[2]) < 4.5
+    )
+    if fondo_uniforme:
+        fg_solido = (~es_fondo_esquina) & (dist_min_bg > 1.6)
+        frac_sol = float(fg_solido.mean())
+        if 0.04 <= frac_sol <= 0.85:
+            fg_solido = cv2.morphologyEx(
+                fg_solido.astype(np.uint8), cv2.MORPH_CLOSE,
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            ) > 0
+            num_l, lbl_l, st_l, _ = cv2.connectedComponentsWithStats(fg_solido.astype(np.uint8), connectivity=8)
+            if num_l > 1:
+                areas_l = st_l[1:, cv2.CC_STAT_AREA]
+                max_al = areas_l.max()
+                keep_l = np.zeros(num_l, dtype=bool)
+                for idx_c, area_c in enumerate(areas_l, start=1):
+                    if area_c >= max(max_al * 0.14, 0.006 * h * w):
+                        keep_l[idx_c] = True
+                fg_solido = keep_l[lbl_l]
+            fg_solido = _rellenar_huecos_preservando_aberturas(
+                fg_solido, dist_min_bg=dist_min_bg, frac_min_hueco=0.0025
+            )
+            if fg_solido.sum() >= 0.02 * h * w:
+                return fg_solido
 
     # Detectar sombras suaves sobre el fondo (menor luminancia que el fondo pero casi el mismo matiz/baja saturación)
     med_global_borde = np.median(lab[borde_mask], axis=0)
