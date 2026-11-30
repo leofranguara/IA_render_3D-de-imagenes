@@ -35,6 +35,7 @@ def construir_malla_volumetrica(
     mapa_realce: np.ndarray | None = None,
     factor_plano: float = 0.0,
     es_horizontal_34: bool = False,
+    es_esferico: bool = False,
 ) -> trimesh.Trimesh:
     """
     Construye una malla 3D a partir del mapa de disparidad/profundidad:
@@ -79,30 +80,37 @@ def construir_malla_volumetrica(
         alto_fg = float(ys_fg.max() - ys_fg.min())
         diametro_transversal = min(max(2.3 * max_dist, 32.0), max(min(ancho_fg, alto_fg) * 1.15, 32.0))
         es_plano = factor_plano >= 0.70
-        if es_plano:
-            coef_espesor = 0.24
-        elif es_horizontal_34:
-            coef_espesor = 0.32
+        if es_esferico:
+            # Semiesfera exacta 1:1 (al valor por defecto grosor_espejo=0.65 genera una esfera perfecta)
+            radio_esfera = 0.25 * (ancho_fg + alto_fg) * escala_xy
+            semiespesor_max = radio_esfera * (factor_grosor / 0.65)
+            envolvente = np.ones_like(d, dtype=np.float32)
+            dz = np.where(fg, semiespesor_max * np.clip(d, 0.0, 1.0), 0.0).astype(np.float32)
         else:
-            coef_espesor = 0.48
-        semiespesor_max = coef_espesor * diametro_transversal * escala_xy * factor_grosor
+            if es_plano:
+                coef_espesor = 0.24
+            elif es_horizontal_34:
+                coef_espesor = 0.32
+            else:
+                coef_espesor = 0.48
+            semiespesor_max = coef_espesor * diametro_transversal * escala_xy * factor_grosor
 
-        # Bisel corto para piezas rígidas/planas (aristas nítidas) o bisel suave para objetos curvos
-        if es_plano:
-            frac_bisel = 0.05
-        elif es_horizontal_34:
-            frac_bisel = 0.12
-        else:
-            frac_bisel = 0.18
-        r_borde = np.clip(dist_px / (max_dist * frac_bisel + 1e-6), 0.0, 1.0)
-        envolvente = np.sqrt(np.clip(2.0 * r_borde - r_borde * r_borde, 0.0, 1.0))
+            # Bisel corto para piezas rígidas/planas (aristas nítidas) o bisel suave para objetos curvos
+            if es_plano:
+                frac_bisel = 0.05
+            elif es_horizontal_34:
+                frac_bisel = 0.12
+            else:
+                frac_bisel = 0.18
+            r_borde = np.clip(dist_px / (max_dist * frac_bisel + 1e-6), 0.0, 1.0)
+            envolvente = np.sqrt(np.clip(2.0 * r_borde - r_borde * r_borde, 0.0, 1.0))
 
-        k_blur = (3, 3) if es_plano else (5, 5)
-        d_suave = cv2.GaussianBlur(d, k_blur, 0)
-        d_norm = np.clip((d_suave - 0.12) / 0.88, 0.0, 1.0)
-        dz = semiespesor_max * (0.10 * envolvente + 0.90 * d_norm * envolvente)
-        dz = cv2.GaussianBlur(dz.astype(np.float32), k_blur, 0)
-        dz[~fg] = 0.0
+            k_blur = (3, 3) if es_plano else (5, 5)
+            d_suave = cv2.GaussianBlur(d, k_blur, 0)
+            d_norm = np.clip((d_suave - 0.12) / 0.88, 0.0, 1.0)
+            dz = semiespesor_max * (0.10 * envolvente + 0.90 * d_norm * envolvente)
+            dz = cv2.GaussianBlur(dz.astype(np.float32), k_blur, 0)
+            dz[~fg] = 0.0
 
         # Extrusión frontal de boquillas/tubos salientes (sobresale solo por delante, sin deformar la espalda)
         dz_frente = dz.copy()

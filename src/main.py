@@ -236,6 +236,7 @@ def ejecutar_pipeline(
         mapa_realce=info.get("mapa_realce", None),
         factor_plano=info.get("factor_plano", 0.0),
         es_horizontal_34=info.get("es_horizontal_34", False),
+        es_esferico=info.get("es_esferico", False),
     )
 
     ruta_vistas = os.path.join(carpeta_salida, "vistas.png")

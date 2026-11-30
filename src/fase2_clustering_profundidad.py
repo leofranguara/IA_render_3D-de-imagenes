@@ -722,6 +722,46 @@ def _detectar_objeto_plano_extruido(
     return factor_plano, z_plano, mapa_huecos_ciegos
 
 
+def _detectar_objeto_esferico(mascara_fg: np.ndarray) -> tuple[bool, np.ndarray | None]:
+    """
+    Detecta de forma geométrica si la silueta del objeto corresponde a un cuerpo circular/esférico
+    (pelota, esfera, planeta, fruta redonda) mediante circularidad de contorno y relación de aspecto.
+    Si es esférico, devuelve (True, mapa_semiesfera exacta en [0, 1]).
+    """
+    H, W = mascara_fg.shape
+    area_fg = int(mascara_fg.sum())
+    if area_fg < 200:
+        return False, None
+
+    # Descartar si tiene agujeros pasantes
+    huecos = ndi.binary_fill_holes(mascara_fg) & (~mascara_fg)
+    if int(huecos.sum()) > max(20, int(0.002 * area_fg)):
+        return False, None
+
+    contornos, _ = cv2.findContours(mascara_fg.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contornos:
+        return False, None
+    cnt = max(contornos, key=cv2.contourArea)
+    area = float(cv2.contourArea(cnt))
+    perim = float(cv2.arcLength(cnt, True))
+    if perim < 1e-3:
+        return False, None
+
+    circularidad = 4.0 * np.pi * area / (perim * perim)
+    _, _, bw, bh = cv2.boundingRect(cnt)
+    aspecto = max(bw, bh) / max(min(bw, bh), 1.0)
+    if circularidad < 0.84 or aspecto > 1.18:
+        return False, None
+
+    (cx, cy), radio = cv2.minEnclosingCircle(cnt)
+    radio = max(float(radio), 4.0)
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    r2 = ((xs - float(cx)) ** 2 + (ys - float(cy)) ** 2) / (radio * radio)
+    z_esfera = np.sqrt(np.clip(1.0 - r2, 0.0, 1.0)).astype(np.float32)
+    z_esfera[~mascara_fg] = 0.0
+    return True, z_esfera
+
+
 def _profundidad_volumetrica_objeto(
     img_rgb: np.ndarray,
     img_lab: np.ndarray,
@@ -745,6 +785,13 @@ def _profundidad_volumetrica_objeto(
     """
     if anat_retrato is not None and anat_retrato.get("es_retrato", False):
         return _profundidad_anatomica_retrato(img_rgb, img_lab, mascara_fg, anat_retrato)
+
+    # Verificar si la silueta es un cuerpo esférico/circular (evita deformación tipo limón en los bordes)
+    es_esferico, z_esfera = _detectar_objeto_esferico(mascara_fg)
+    if info_objeto is not None:
+        info_objeto["es_esferico"] = es_esferico
+    if es_esferico and z_esfera is not None:
+        return z_esfera
 
     # Verificar si se trata de una pieza rígida de caras planas extruidas (ej. pieza mecánica/placa)
     factor_plano, z_plano, mapa_huecos_ciegos = _detectar_objeto_plano_extruido(
@@ -1089,14 +1136,18 @@ def agrupar_e_inferir_profundidad(
         )
 
     factor_plano = float(info_objeto.get("factor_plano", 0.0))
+    es_esferico = bool(info_objeto.get("es_esferico", False))
     info_escena["mapa_cavidad"] = mapa_cavidad
     info_escena["mapa_realce"] = mapa_realce
     info_escena["factor_plano"] = factor_plano
+    info_escena["es_esferico"] = es_esferico
     info_escena["es_horizontal_34"] = bool(info_objeto.get("es_horizontal_34", False))
 
-    # 3. Regularización por superpíxeles (Make3D) sin destruir la continuidad anatómica
+    # 3. Regularización por superpíxeles (Make3D) sin destruir la continuidad anatómica ni esférica
     planos = _ajuste_planos_por_superpixel(mapa_geom, slic_map)
-    if tipo_escena == "retrato":
+    if es_esferico:
+        peso_planos = 0.0
+    elif tipo_escena == "retrato":
         peso_planos = 0.12
     elif tipo_escena == "arquitectura" or factor_plano >= 0.70:
         peso_planos = 0.45
@@ -1106,7 +1157,10 @@ def agrupar_e_inferir_profundidad(
 
     # 4. Refinamiento final de bordes SIN contaminar la profundidad con el albedo (colores oscuros/claros)
     if mascara_fg is not None:
-        if factor_plano >= 0.70:
+        if es_esferico:
+            # Preservar la curvatura exacta de semiesfera sqrt(1 - r^2) hasta el ecuador sin pellizco de borde
+            mapa_z_final = np.where(mascara_fg, np.clip(mapa_z_bruto, 0.0, 1.0), 0.0).astype(np.float32)
+        elif factor_plano >= 0.70:
             # Pieza rígida/plana: preservar aristas nítidas y meseta sin abombamiento
             z_suave = cv2.GaussianBlur(mapa_z_bruto, (3, 3), 0)
             mapa_z_final = np.where(mascara_fg, np.clip(z_suave, 0.15, 1.0), 0.0).astype(np.float32)
